@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server'
 import { sql } from '@/lib/db'
 import { HttpError, route } from '@/lib/http'
 import { adminAction } from '@/lib/admin/route'
+import { requireAdmin } from '@/lib/admin'
 import { makeMeetupPdf } from '@/lib/admin/pdf'
 import { loadPdfMeetup } from '@/lib/pdf/data'
 import { buildMeetupPdf, isStyle } from '@/lib/pdf/index'
@@ -13,6 +14,8 @@ export const maxDuration = 60
 
 // GET /api/admin/meetups/<number>/pdf?style=magazine|classic — redirects to stored PDF or generates & streams on the fly.
 export const GET = route<{ number: string }>(async (req: NextRequest, { params }) => {
+  const g = await requireAdmin(req)
+  if ('response' in g) return g.response
   const { number } = await params
   const n = Number(number)
   if (!Number.isInteger(n)) throw new HttpError(404, 'Meetup not found')
