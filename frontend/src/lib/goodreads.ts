@@ -1,5 +1,6 @@
 import { sql } from './db'
 import { authorId } from './writes'
+import { safeFetch } from './safeFetch'
 
 export interface BookSuggestion {
   id?: string
@@ -220,13 +221,12 @@ export async function resolveMediaUrl(url: string): Promise<BookSuggestion | Rec
 
   // 2. General OpenGraph & HTML scraper
   try {
-    const resp = await fetch(cleanUrl, {
+    const resp = await safeFetch(cleanUrl, {
       headers: {
         'User-Agent': UA,
         'Accept-Language': 'en-US,en;q=0.9',
       },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(4500),
+      timeoutMs: 4500,
     })
     const rawHtml = (await resp.text()).slice(0, 400_000)
 
