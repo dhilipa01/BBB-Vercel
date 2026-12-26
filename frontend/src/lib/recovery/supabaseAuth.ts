@@ -1,5 +1,4 @@
 // Server-side calls to Supabase Auth. The service-role key stays here (server only, never NEXT_PUBLIC_).
-import type { Q } from '../sessionDb'
 import type { SetPassword } from './reset'
 
 /** Is this the right password for this email? Asks Supabase Auth (the browser is not trusted to say so). */
@@ -17,6 +16,9 @@ export async function passwordOk(email: string, password: string): Promise<boole
   return !!r && r.ok
 }
 
+// Sessions are already revoked here: GoTrue adminUserUpdate (internal/api/admin.go) calls user.UpdatePassword(tx, nil),
+// and models.UpdatePassword with no session id runs Logout(tx, u.ID) = DELETE FROM auth.sessions WHERE user_id (refresh_tokens cascade).
+// valid_after (auth_security) stays the app-side guard for access tokens already issued (JWTs live until expiry).
 /** Set a login's password with the Admin API. The password is never logged. */
 export const setPasswordAdmin: SetPassword = async (userId, password) => {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL
@@ -35,10 +37,4 @@ export const setPasswordAdmin: SetPassword = async (userId, password) => {
   // A password-policy message is safe to show: the secret has already been proven.
   const m = j?.msg ?? j?.message ?? ''
   return { ok: false, message: r.status === 422 && m ? m : 'Could not set the new password. Try again in a minute.' }
-}
-
-/** Belt and braces on top of valid_after: drop the login's Supabase sessions so refresh tokens stop working. Only where the auth schema has them. */
-export async function dropSupabaseSessions(db: Q, userId: string): Promise<void> {
-  const [r] = await db<{ e: boolean }[]>`select to_regclass('auth.sessions') is not null as e`
-  if (r?.e) await db.unsafe('delete from auth.sessions where user_id = $1', [userId])
 }

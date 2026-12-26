@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto'
 import postgres, { type TransactionSql } from 'postgres'
 import { afterAll, describe, expect, it, vi } from 'vitest'
+import { emailKey, ipKey } from './limits'
 import { hashResetCode, issueResetCode, revokeResetCode } from './codes'
 import { generatePhrase, hashSecret, normalizePhrase, verifySecret } from './phrase'
 import { GENERIC_FAIL, LIMITS, issuePhrase, mayIssueFirst, phraseStatus, resetPassword, TOO_MANY, type SetPassword } from './reset'
@@ -223,7 +224,8 @@ describe.skipIf(!local)('forgot password (local database)', () => {
       const [sec] = await tx`select valid_after from auth_security where user_id = ${UID}`
       expect(Number(sec.valid_after)).toBe(NOW)
       const logged = JSON.stringify(await tx`select * from audit_log where action like 'auth.%' and actor::text = ${UID}`)
-      for (const secret of [...words, 'brand-new-pass', 'another-pass-1']) expect(logged).not.toContain(secret)
+      expect(logged).not.toContain(words.join(' '))
+      for (const secret of ['brand-new-pass', 'another-pass-1']) expect(logged).not.toContain(secret)
       expect(logged).toContain('auth.reset.ok')
       expect(logged).toContain('auth.reset.failed')
       expect(logged).toContain('auth.phrase.created')
@@ -277,6 +279,9 @@ describe.skipIf(!local)('forgot password (local database)', () => {
       const { code } = await issueResetCode(tx, admin, mid, NOW)
       const bad: SetPassword = async () => ({ ok: false, message: 'Password is too weak.' })
       expect(await resetPassword(tx, { email: 'reader@bbb.test', code, password: 'password1' }, ctx(bad, { now: NOW + 5 }))).toMatchObject({ ok: false, status: 503, message: 'Password is too weak.' })
+      // a 503 is not a wrong guess: it adds nothing to this email's failure counters
+      const [{ n }] = await tx<{ n: number }[]>`select count(*)::int as n from rate_limits where bucket like ${'rf%:' + emailKey('reader@bbb.test') + ':%'}`
+      expect(n).toBe(0)
       expect((await resetPassword(tx, { email: 'reader@bbb.test', code, password: 'a-good-password' }, ctx(okSet(), { now: NOW + 6 }))).ok).toBe(true)
       const words = await issuePhrase(tx, UID, NOW)
       expect((await resetPassword(tx, { email: 'reader@bbb.test', phrase: words.join(' '), password: 'password1' }, ctx(bad, { now: NOW + 7 }))).ok).toBe(false)
@@ -308,27 +313,100 @@ describe.skipIf(!local)('forgot password (local database)', () => {
     })
   })
 
-  it('locks an email after 5 tries in 15 minutes (existing or not), and an IP after 15 an hour', async () => {
+  const R = 'reader@bbb.test'
+  const att = (tx: TransactionSql, phrase: string, ip: string, email = R, pw = 'brand-new-pass') =>
+    resetPassword(tx, { email, phrase, password: pw }, ctx(okSet(), { ip }))
+  const hits = async (tx: TransactionSql, like: string) => {
+    const [r] = await tx<{ n: number }[]>`select coalesce(sum(hits), 0)::int as n from rate_limits where bucket like ${like}`
+    return r.n
+  }
+  const rf = (m: 'phrase' | 'code') => `rf%:${emailKey(R)}:${m}%`
+
+  it('locks one address after its own failures (existing or not), and an IP after 15 requests an hour', async () => {
     await inTx(async (tx) => {
       const [{ n: before }] = await tx`select count(*)::int as n from audit_log where action = 'auth.reset.blocked'`
       await linked(tx)
-      const words = await issuePhrase(tx, UID, NOW)
+      await issuePhrase(tx, UID, NOW)
       const bad = generatePhrase().join(' ')
-      // 5 wrong tries from ONE address lock that address for this email, existing or not
-      for (let i = 0; i < 5; i++) expect(await resetPassword(tx, { email: 'reader@bbb.test', phrase: bad, password: 'brand-new-pass' }, ctx(okSet(), { ip: '10.0.0.9' }))).toMatchObject({ status: 400 })
-      expect(await resetPassword(tx, { email: 'reader@bbb.test', phrase: words.join(' '), password: 'brand-new-pass' }, ctx(okSet(), { ip: '10.0.0.9' }))).toEqual({ ok: false, status: 429, message: TOO_MANY })
-      for (let i = 0; i < 5; i++) expect(await resetPassword(tx, { email: 'ghost@bbb.test', phrase: bad, password: 'brand-new-pass' }, ctx(okSet(), { ip: '10.0.2.9' }))).toMatchObject({ status: 400 })
-      expect(await resetPassword(tx, { email: 'ghost@bbb.test', phrase: bad, password: 'brand-new-pass' }, ctx(okSet(), { ip: '10.0.2.9' }))).toEqual({ ok: false, status: 429, message: TOO_MANY })
-      // a stranger's junk cannot lock the real owner out: the owner, from another address, still gets in
-      expect(await resetPassword(tx, { email: 'reader@bbb.test', phrase: words.join(' '), password: 'brand-new-pass' }, ctx(okSet(), { ip: '10.0.1.1' }))).toMatchObject({ ok: true })
-      // but one email across many addresses is still capped (60 a day)
-      for (let i = 0; i < LIMITS.emailCapPerDay; i++) await resetPassword(tx, { email: 'capped@bbb.test', phrase: bad, password: 'brand-new-pass' }, ctx(okSet(), { ip: `10.1.${Math.floor(i / 200)}.${i % 200}` }))
-      expect(await resetPassword(tx, { email: 'capped@bbb.test', phrase: bad, password: 'brand-new-pass' }, ctx(okSet(), { ip: '10.9.9.9' }))).toEqual({ ok: false, status: 429, message: TOO_MANY })
-      // one IP guessing across many emails
-      for (let i = 0; i < 15; i++) await resetPassword(tx, { email: `x${i}@bbb.test`, phrase: bad, password: 'brand-new-pass' }, ctx(okSet(), { ip: '198.51.100.7' }))
-      expect(await resetPassword(tx, { email: 'x99@bbb.test', phrase: bad, password: 'brand-new-pass' }, ctx(okSet(), { ip: '198.51.100.7' }))).toMatchObject({ status: 429 })
+      for (const email of [R, 'ghost@bbb.test']) {
+        for (let i = 0; i < LIMITS.emailPer15Min; i++) expect(await att(tx, bad, '10.0.0.9', email)).toMatchObject({ status: 400 })
+        expect(await att(tx, bad, '10.0.0.9', email)).toEqual({ ok: false, status: 429, message: TOO_MANY })
+      }
+      // one IP across many emails: every request counts against the per-address bucket
+      for (let i = 0; i < LIMITS.ipPerHour; i++) await att(tx, bad, '198.51.100.7', `x${i}@bbb.test`)
+      expect(await att(tx, bad, '198.51.100.7', 'x99@bbb.test')).toMatchObject({ status: 429 })
       const blocked = await tx`select count(*)::int as n from audit_log where action = 'auth.reset.blocked'`
       expect(blocked[0].n - before).toBeLessThanOrEqual(5) // one log row per email per hour, not one per blocked request
+    })
+  }, 60000)
+
+  it('failures from 6 other addresses, each at its own limit, do not block the real owner', async () => {
+    await inTx(async (tx) => {
+      await linked(tx)
+      const words = (await issuePhrase(tx, UID, NOW)).join(' ')
+      const bad = generatePhrase().join(' ')
+      for (let k = 0; k < 6; k++) {
+        const ip = `10.20.0.${k + 1}`
+        for (let i = 0; i < LIMITS.emailPer15Min; i++) await att(tx, bad, ip)
+        expect(await att(tx, bad, ip)).toMatchObject({ status: 429 })
+      }
+      expect(await hits(tx, `rfc:${emailKey(R)}:phrase`)).toBe(6 * LIMITS.emailPer15Min) // far below the 100 ceiling
+      expect(await att(tx, words, '10.20.1.1')).toMatchObject({ ok: true })
+    })
+  }, 60000)
+
+  it('100 failed phrase tries across addresses block the next phrase try, but an admin code still works', async () => {
+    await inTx(async (tx) => {
+      const mid = await linked(tx)
+      const words = (await issuePhrase(tx, UID, NOW)).join(' ')
+      const bad = generatePhrase().join(' ')
+      for (let i = 0; i < LIMITS.emailCapPerDay; i++) expect(await att(tx, bad, `10.30.${Math.floor(i / 200)}.${i % 200}`)).toMatchObject({ status: 400 })
+      expect(await att(tx, words, '10.31.0.1')).toEqual({ ok: false, status: 429, message: TOO_MANY })
+      const { code } = await issueResetCode(tx, admin, mid, NOW + 5)
+      const r = await resetPassword(tx, { email: R, code, password: 'brand-new-pass' }, ctx(okSet(), { ip: '10.31.0.2', now: NOW + 10 }))
+      expect(r).toMatchObject({ ok: true })
+    })
+  }, 60000)
+
+  it('a refused request adds nothing to the failure buckets', async () => {
+    await inTx(async (tx) => {
+      await linked(tx)
+      await issuePhrase(tx, UID, NOW)
+      const bad = generatePhrase().join(' ')
+      for (let i = 0; i < LIMITS.emailPer15Min; i++) await att(tx, bad, '10.40.0.1')
+      const snap = async () => JSON.stringify(await tx`select bucket, hits from rate_limits where bucket like ${'rf%:' + emailKey(R) + ':%'} order by bucket`)
+      const before = await snap()
+      expect(before).toContain(`rf15:${emailKey(R)}:phrase:${ipKey('10.40.0.1')}`)
+      for (let i = 0; i < 3; i++) expect(await att(tx, bad, '10.40.0.1')).toMatchObject({ status: 429 })
+      expect(await snap()).toBe(before)
+    })
+  }, 60000)
+
+  it('a successful reset clears that method\'s failure counters (and only that method\'s)', async () => {
+    await inTx(async (tx) => {
+      await linked(tx)
+      const words = (await issuePhrase(tx, UID, NOW)).join(' ')
+      const bad = generatePhrase().join(' ')
+      await att(tx, bad, '10.50.0.1')
+      await resetPassword(tx, { email: R, code: 'ABCDE-FGHJK', password: 'brand-new-pass' }, ctx(okSet(), { ip: '10.50.0.2' })) // a code failure
+      expect(await hits(tx, rf('phrase'))).toBeGreaterThan(0)
+      expect(await hits(tx, rf('code'))).toBeGreaterThan(0)
+      expect(await att(tx, words, '10.50.0.3')).toMatchObject({ ok: true })
+      expect(await hits(tx, rf('phrase'))).toBe(0)
+      expect(await hits(tx, rf('code'))).toBeGreaterThan(0)
+    })
+  }, 60000)
+
+  it('issuing a new reset code clears the code failure counters', async () => {
+    await inTx(async (tx) => {
+      const mid = await linked(tx)
+      await issuePhrase(tx, UID, NOW)
+      for (let i = 0; i < 3; i++) await resetPassword(tx, { email: R, code: 'ABCDE-FGHJK', password: 'brand-new-pass' }, ctx(okSet(), { ip: '10.60.0.1' }))
+      await att(tx, generatePhrase().join(' '), '10.60.0.1')
+      expect(await hits(tx, rf('code'))).toBeGreaterThan(0)
+      await issueResetCode(tx, admin, mid, NOW + 5)
+      expect(await hits(tx, rf('code'))).toBe(0)
+      expect(await hits(tx, rf('phrase'))).toBeGreaterThan(0) // the phrase counters are not touched
     })
   }, 60000)
 

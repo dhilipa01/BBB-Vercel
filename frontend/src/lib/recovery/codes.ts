@@ -3,6 +3,7 @@ import { HttpError } from '../http'
 import { newInviteCode, normalizeCode } from '../invite'
 import type { Caller } from '../session'
 import type { Q } from '../sessionDb'
+import { clearFailures, emailKey } from './limits'
 import { audit } from '../audit'
 import type { TransactionSql } from 'postgres'
 
@@ -23,6 +24,8 @@ export async function issueResetCode(db: Q, who: Caller, memberId: string, now =
   const id = randomUUID()
   const expires = now + RESET_CODE_SECONDS
   await db`insert into reset_codes (id, user_id, member_id, code_hash, created_by, created_at, expires_at) values (${id}, ${m.auth_user_id}, ${m.id}, ${hashResetCode(normalizeCode(code)!)}, ${who.id}, ${now}, ${expires})`
+  const [login] = await db<{ email: string | null }[]>`select lower(email) as email from auth.users where id = ${m.auth_user_id}::uuid`
+  if (login?.email) await clearFailures(db, emailKey(login.email), 'code') // a fresh code starts with a clean slate for this login
   await audit(db as TransactionSql, who, 'member.reset_code', 'members', m.id, null, { code_id: id, expires_at: expires })
   return { code, expires_at: expires, member: m.display_name, code_id: id }
 }

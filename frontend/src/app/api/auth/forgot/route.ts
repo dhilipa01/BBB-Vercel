@@ -3,7 +3,7 @@ import { sql } from '@/lib/db'
 import { apiError, ok, route } from '@/lib/http'
 import { readJson } from '@/lib/session'
 import { resetPassword } from '@/lib/recovery/reset'
-import { dropSupabaseSessions, setPasswordAdmin } from '@/lib/recovery/supabaseAuth'
+import { setPasswordAdmin } from '@/lib/recovery/supabaseAuth'
 
 export const dynamic = 'force-dynamic'
 const NO_STORE = { 'Cache-Control': 'private, no-store' }
@@ -18,7 +18,6 @@ export const POST = route(async (req: NextRequest) => {
     ip,
     now: Math.floor(Date.now() / 1000),
     setPassword: setPasswordAdmin,
-    sessionsGone: dropSupabaseSessions,
   })
   if (!r.ok) return apiError(r.status, r.message, r.status === 429 ? { 'Retry-After': '900', ...NO_STORE } : NO_STORE)
   return ok({ phrase: r.phrase }, NO_STORE)

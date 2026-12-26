@@ -1,18 +1,17 @@
-import { createHash } from 'node:crypto'
 import { normalizeCode } from '../invite'
 import type { Q } from '../sessionDb'
 import { FRESH_WINDOW } from '../sessionPolicy'
 import { hashResetCode } from './codes'
+import { LIMITS, clearFailures, emailKey, failuresExceeded, hit, ipKey, recordFailure } from './limits'
 import { generatePhrase, hashSecret, normalizePhrase, verifySecret } from './phrase'
 
 export const GENERIC_FAIL = 'These details do not match. Check your email and the words or code, then try again.'
 export const TOO_MANY = 'Too many tries. Wait a while and try again.'
 export const MIN_MS = 700 // every answer after the limits takes at least this long, found or not
-// emailPer15Min/emailPerDay are counted per (email, ip), so a stranger's junk attempts only lock out that stranger's IP.
-// emailCapPerDay is the ceiling for one email across all IPs: guessing stays capped at 60 a day against 132-bit words / 50-bit codes.
-export const LIMITS = { ipPerHour: 15, emailPer15Min: 5, emailPerDay: 10, emailCapPerDay: 60 }
+// Limits live in ./limits (re-exported here). Only the per-address bucket reset-ip counts every request; the per-email
+// counters count FAILED guesses only, per method (phrase | code), and a success clears them. See limits.ts.
+export { LIMITS }
 
-const sha = (s: string) => createHash('sha256').update(s).digest('hex')
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 export type SetPassword = (userId: string, password: string) => Promise<{ ok: true } | { ok: false; message: string }>
 export type ResetResult = { ok: true; phrase: string[] } | { ok: false; status: 400 | 422 | 429 | 503; message: string }
@@ -21,11 +20,6 @@ export type ResetResult = { ok: true; phrase: string[] } | { ok: false; status: 
 export async function auditAuth(db: Q, action: string, actor: string | null, email: string | null, rowId: string | null, after: unknown) {
   await db`insert into audit_log (actor, actor_email, action, table_name, row_id, after)
            values (${actor}, ${email}, ${action}, 'auth.users', ${rowId}, ${after === null || after === undefined ? null : db.json(after as never)})`
-}
-
-async function hit(db: Q, bucket: string, window: number, limit: number): Promise<boolean> {
-  const [r] = await db<{ ok: boolean }[]>`select hit_rate_limit(${bucket}, ${window}, ${limit}) as ok`
-  return r ? r.ok : true
 }
 
 /** Make (or replace) the login's phrase. Returns the words, to be shown once. */
@@ -48,12 +42,12 @@ export const mayIssueFirst = (has: boolean, sessionStart: number | null | undefi
 /**
  * Forgot password, in one request: email + (12 words | admin code) + new password.
  * Same failure for an unknown email, a login without a phrase, wrong words and a wrong, expired, used or revoked code.
- * Limits are counted for every email whether or not it exists. The secret is consumed first and given back if setting the password fails.
+ * Failures are counted for every email whether or not it exists (see limits.ts). The secret is consumed first and given back if setting the password fails.
  */
 export async function resetPassword(
   db: Q,
   input: { email: unknown; phrase?: unknown; code?: unknown; password: unknown },
-  ctx: { ip: string; now: number; setPassword: SetPassword; minMs?: number; sessionsGone?: (db: Q, userId: string) => Promise<void> },
+  ctx: { ip: string; now: number; setPassword: SetPassword; minMs?: number },
 ): Promise<ResetResult> {
   const t0 = Date.now()
   const finish = async <T,>(r: T): Promise<T> => {
@@ -73,21 +67,19 @@ export async function resetPassword(
   if (method === 'phrase' && !phrase) return { ok: false, status: 422, message: 'Enter all 12 words, separated by spaces.' }
   if (method === 'code' && !code) return { ok: false, status: 422, message: 'That reset code does not look right. It has 10 letters and numbers.' }
 
-  const eh = sha(email).slice(0, 16)
-  const ih = sha(ctx.ip).slice(0, 12)
-  const [a, b, c, d] = [
-    await hit(db, `reset-ip:${ctx.ip}`, 3600, LIMITS.ipPerHour),
-    await hit(db, `reset-mail:${eh}:${ih}`, 900, LIMITS.emailPer15Min),
-    await hit(db, `reset-day:${eh}:${ih}`, 86400, LIMITS.emailPerDay),
-    await hit(db, `reset-cap:${eh}`, 86400, LIMITS.emailCapPerDay),
-  ]
-  if (!(a && b && c && d)) {
+  const eh = emailKey(email)
+  const ih = ipKey(ctx.ip)
+  // Only the per-address bucket counts every request. The per-email failure counters are read, never bumped, here:
+  // a refused request must not add to them, or a stranger could burn the owner's allowance.
+  const ipOk = await hit(db, `reset-ip:${ctx.ip}`, 3600, LIMITS.ipPerHour)
+  if (!ipOk || (await failuresExceeded(db, eh, ih, method))) {
     if (await hit(db, `reset-log:${eh}`, 3600, 1)) await auditAuth(db, 'auth.reset.blocked', null, null, null, { email_sha256: eh, method })
     return finish({ ok: false, status: 429, message: TOO_MANY })
   }
 
   const [u] = await db<{ id: string }[]>`select id::text as id from auth.users where lower(email) = ${email} limit 1`
   const fail = async (why: string): Promise<ResetResult> => {
+    await recordFailure(db, eh, ih, method) // a real wrong guess: counts against this email+method (and this address)
     await auditAuth(db, 'auth.reset.failed', u?.id ?? null, null, u?.id ?? null, { email_sha256: eh, method, why })
     return finish({ ok: false, status: 400, message: GENERIC_FAIL })
   }
@@ -149,7 +141,7 @@ export async function resetPassword(
     await auditAuth(db, 'auth.reset.error', u.id, null, u.id, { method, message: set.message })
     return finish({ ok: false, status: 503, message: set.message })
   }
-  if (ctx.sessionsGone) await ctx.sessionsGone(db, u.id).catch(() => {})
+  await clearFailures(db, eh, method)
   await auditAuth(db, 'auth.reset.ok', u.id, null, u.id, { method })
   await auditAuth(db, 'auth.phrase.created', u.id, null, u.id, { via: 'reset' })
   return finish({ ok: true, phrase: newWords })
